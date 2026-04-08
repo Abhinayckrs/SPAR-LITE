@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 nix = { version = "0.27", features = ["sched"] }
+libc = "0.2"
