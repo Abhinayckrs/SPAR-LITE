@@ -1,0 +1,23 @@
+========================================================
+  SPAR-LITE Benchmark Results — Wed Apr  8 03:33:14 PM IST 2026
+  CPU  : 12th Gen Intel(R) Core(TM) i5-12400
+  Cores: 12 | Compute→Core 0 | BG→Core 5
+========================================================
+
+  Metric: Memtable Inserts in 10s (higher = better)
+
+  Baseline     Mean (inserts)      Std Dev          Min          Max
+  --------     --------------      -------          ---          ---
+  A (raw CFS)        10134075    ±1074602      9252155     12216026
+  B (taskset)        10430262     ±970072      9295399     11754163
+  C (SPAR-LITE)       10077410     ±284193      9802616     10547418
+
+  Speedup ratios:
+    B vs A (isolation gain only)         : 1.03×
+    C vs A (full SPAR-LITE gain)          : 0.99×
+    C vs B (phase-awareness contribution) : 0.97×
+
+  Thesis interpretation:
+    If C > B: phase-awareness matters beyond mere isolation.
+    If C ≈ B: gain is from core isolation, not dynamic pinning.
+========================================================
