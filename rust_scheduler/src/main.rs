@@ -1,121 +1,155 @@
-//use std::os::unix::net::{UnixListener, UnixStream};
-//use std::io::{BufReader, BufRead};
-//use std::thread;
-//use std::fs;
-//use std::path::Path;
-//use nix::sched::{sched_setaffinity, CpuSet};
-use nix::unistd::Pid;
 use nix::libc;
-
-/*
-
-Old Rust Daemon where we were using UDS socket streams to test the count of the I-O Phase 
-const SOCKET_PATH: &str = "/tmp/spar.sock";
-
-fn main() {
-    if Path::new(SOCKET_PATH).exists() {
-        let _ = fs::remove_file(SOCKET_PATH);
-    }
-
-    let listener = UnixListener::bind(SOCKET_PATH).expect("Failed to bind socket");
-    println!("Rust scheduler listening on {}", SOCKET_PATH);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => { thread::spawn(|| handle_connection(stream)); }
-            Err(e) => eprintln!("Connection failed: {}", e),
-        }
-    }
-}
-
-fn handle_connection(stream: UnixStream) {
-    let mut reader = BufReader::new(stream);
-    let mut buffer = String::new();
-
-    if let Ok(_) = reader.read_line(&mut buffer) {
-        let parts: Vec<&str> = buffer.trim().split(',').collect();
-        if parts.len() == 2 {
-            if let Ok(tid) = parts[0].parse::<i32>() {
-                let phase = parts[1];
-                let target_core = match phase {
-                    "compute" => 0,
-                    "io"      => 1,
-                    _         => return,
-                };
-
-                let mut cpu_set = CpuSet::new();
-                if let Ok(_) = cpu_set.set(target_core) {
-                    let pid = Pid::from_raw(tid);
-                    match sched_setaffinity(pid, &cpu_set) {
-                        Ok(_) => println!("Moved Thread {} to Core {} ({})", tid, target_core, phase),
-                        Err(e) => eprintln!("Failed to move Thread {}: {}", tid, e),
-                    }
-                }
-            }
-        }
-    }
-}
-    */
-
-use std::sync::atomic::{AtomicU64, Ordering}; // Changed to AtomicU64
-use std::{ptr, thread, time::Duration};
 use nix::sched::{sched_setaffinity, CpuSet};
-//use nix::unistd::Pid;
+use nix::unistd::Pid;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{ptr, thread, time::Duration};
 
+// ─── Constants ────────────────────────────────────────────────────────────────
 const MAX_THREADS: usize = 1024;
-const SHM_NAME: &str = "/spar_lite_shm\0";
+
+// The daemon can monitor either workload — just change this constant:
+//   "/spar_lite_lsm_shm\0"   → lsm_workload  (2 threads)
+//   "/spar_lite_bench_shm\0" → main.cpp bench (4 threads)
+const SHM_NAME: &str = "/spar_lite_lsm_shm\0";
+
+// FIX #1: Named constant instead of magic number so it's easy to change
+//   and matches the workload being monitored
+const WORKLOAD_THREAD_COUNT: usize = 2; // 2 for LSM, 4 for bench
+
+// Phase values — must match the C++ side
+const PHASE_COMPUTE: u8 = 0; // → P-Core
+const PHASE_IO: u8      = 1; // → E-Core
+
+// FIX #2: Max valid phase — used to validate incoming payloads
+const PHASE_MAX: u8 = 1;
 
 fn main() {
-    println!("SPAR-Lite Rust Daemon waiting for LSM Workload...");
+    // ── Detect CPU topology ────────────────────────────────────────────────
+    // FIX #3: Query the number of online CPUs at runtime instead of hardcoding
+    let num_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as usize;
+    if num_cpus < 2 {
+        eprintln!(
+            "WARNING: Only {} CPU core(s) detected. \
+             Both phases will be pinned to core 0.",
+            num_cpus
+        );
+    }
+
+    // Determine which cores to use based on what's available.
+    // On a hybrid CPU (P+E cores), these should ideally be a P-Core and E-Core.
+    // Here we use core 0 for compute and core 1 (if available) for I/O.
+    // For production use, replace with proper hybrid topology detection
+    // via /sys/devices/system/cpu/cpu*/topology/core_type or similar.
+    let core_for_phase = |phase: u8| -> usize {
+        match phase {
+            PHASE_COMPUTE => 0,
+            PHASE_IO      => if num_cpus > 1 { 1 } else { 0 },
+            _             => 0,
+        }
+    };
+
+    println!("SPAR-Lite Rust Daemon starting...");
+    println!("  Monitoring: {}", SHM_NAME.trim_end_matches('\0'));
+    println!("  Watching {} thread slot(s)", WORKLOAD_THREAD_COUNT);
+    println!("  Available CPU cores: {}", num_cpus);
 
     unsafe {
-        let mut shm_fd = -1;
+        // ── Attach to shared memory ────────────────────────────────────────
+        let mut shm_fd: i32 = -1;
         while shm_fd < 0 {
-            shm_fd = libc::shm_open(SHM_NAME.as_ptr() as *const i8, libc::O_RDONLY, 0666);
+            shm_fd = libc::shm_open(
+                SHM_NAME.as_ptr() as *const i8,
+                libc::O_RDONLY,
+                0o666,
+            );
             if shm_fd < 0 {
+                eprintln!("Waiting for C++ workload to create shared memory...");
                 thread::sleep(Duration::from_millis(500));
             }
         }
 
-        let size = MAX_THREADS * std::mem::size_of::<AtomicU64>(); // 64-bit
-        let ptr = libc::mmap(ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, shm_fd, 0);
+        let size = MAX_THREADS * std::mem::size_of::<AtomicU64>();
+        let ptr = libc::mmap(
+            ptr::null_mut(),
+            size,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            shm_fd,
+            0,
+        );
 
         if ptr == libc::MAP_FAILED {
             eprintln!("CRITICAL ERROR: Failed to map shared memory!");
+            libc::close(shm_fd);
             return;
         }
 
-        let shared_state: *const AtomicU64 = ptr as *const AtomicU64;
-        println!("Attached to Shared Memory successfully! Monitoring Phases...");
+        // fd can be closed after mmap — mapping stays valid
+        libc::close(shm_fd);
 
-        // Start at 255 so Phase '0' registers as a change!
-        let mut last_known_state = [255u8; MAX_THREADS];
+        let shared_state: *const AtomicU64 = ptr as *const AtomicU64;
+        println!("Attached to shared memory. Monitoring phases...\n");
+
+        // FIX #4: Use u64 for last_known_state to match payload type
+        // Initialize to u64::MAX so any real phase (0 or 1) triggers on first read
+        let mut last_known_state = [u64::MAX; MAX_THREADS];
 
         loop {
-            for i in 0..2 { // We have 2 threads in our LSM workload
+            for i in 0..WORKLOAD_THREAD_COUNT {  // FIX #5: Use named constant, not magic 2
                 let payload = (*shared_state.add(i)).load(Ordering::Acquire);
-                
-                // Unpack the 64-bit integer back into TID and Phase
-                let tid = (payload >> 32) as i32;
+
+                // Unpack: upper 32 bits = OS TID, lower 8 bits = phase
+                let tid           = (payload >> 32) as i32;
                 let current_phase = (payload & 0xFF) as u8;
-                
-                if current_phase != last_known_state[i] && tid > 0 {
-                    println!("Workload Thread {} (TID: {}) entering Phase {}", i, tid, current_phase);
-                    
-                    // --- THE ACTUAL KERNEL PINNING ---
+
+                // FIX #6: Validate payload before acting on it
+                //   - tid must be a plausible kernel TID (> 1, since 1 is init)
+                //   - phase must be within the known range
+                //   - payload must not be the zero sentinel (uninitialized slot)
+                if payload == 0 || tid <= 1 || current_phase > PHASE_MAX {
+                    continue;
+                }
+
+                if payload != last_known_state[i] {
+                    println!(
+                        "Thread slot {} (TID: {}) → Phase {} ({})",
+                        i,
+                        tid,
+                        current_phase,
+                        if current_phase == PHASE_COMPUTE { "COMPUTE → P-Core" } else { "I/O → E-Core" }
+                    );
+
+                    // ── Pin the thread to the appropriate CPU core ─────────
+                    let target_core = core_for_phase(current_phase); // FIX #7: Runtime-safe
+
                     let mut cpuset = CpuSet::new();
-                    let target_core = if current_phase == 0 { 0 } else { 1 };
-                    cpuset.set(target_core).unwrap();
+                    if let Err(e) = cpuset.set(target_core) {
+                        eprintln!("  → Could not build CpuSet for core {}: {}", target_core, e);
+                        last_known_state[i] = payload;
+                        continue;
+                    }
 
                     match sched_setaffinity(Pid::from_raw(tid), &cpuset) {
-                        Ok(_) => println!("  -> Successfully pinned TID {} to CPU Core {}", tid, target_core),
-                        Err(e) => eprintln!("  -> Failed to pin TID {}: {}", tid, e),
+                        Ok(_) => println!(
+                            "  → Pinned TID {} to CPU core {}",
+                            tid, target_core
+                        ),
+                        Err(e) => eprintln!(
+                            "  → Failed to pin TID {} to core {}: {} \
+                             (thread may have already exited)",
+                            tid, target_core, e
+                        ),
                     }
-                    
-                    last_known_state[i] = current_phase;
+
+                    last_known_state[i] = payload;
                 }
             }
-            thread::sleep(Duration::from_micros(10)); 
+
+            // Poll every 10µs — fast enough to catch phase transitions
+            thread::sleep(Duration::from_micros(10));
         }
+
+        // (unreachable in this daemon, but good practice)
+        // libc::munmap(ptr, size);
     }
 }
